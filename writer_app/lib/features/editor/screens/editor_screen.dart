@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:ui';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import '../word_count.dart';
+import '../caret_formatting.dart';
+import '../list_editing.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 import '../providers/editor_provider.dart';
@@ -25,6 +29,7 @@ import '../../settings/providers/history_provider.dart';
 import '../../sidebar/providers/notes_provider.dart';
 import '../../sidebar/widgets/note_editor_dialog.dart';
 import '../providers/codex_index.dart';
+import '../widgets/editor_selection_actions.dart';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../../search/providers/search_provider.dart';
@@ -32,10 +37,16 @@ import '../../search/widgets/search_popup.dart';
 import '../widgets/sidebar_pulltab.dart';
 import '../widgets/mobile_persistent_toolbar.dart';
 import '../widgets/cheatsheet_overlay.dart';
+import '../widgets/typewriter_pause.dart';
 import '../widgets/typewriter_scroll.dart';
+import '../long_document/windowed_editor.dart';
 import '../utils/toc_parser.dart';
 import '../../../core/platform_context.dart';
 import '../../sidebar/widgets/snapshot_management_dialog.dart';
+
+/// Test hook: how many times the editor screen has built.
+@visibleForTesting
+int editorScreenBuildCount = 0;
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key});
@@ -55,11 +66,14 @@ class _EditorScreenState extends State<EditorScreen> {
   late SearchProvider _searchProvider;
   late EditorProvider _editorProvider;
   int _currentWordCount = 0;
+  int _selectedWordCount = 0;
   String _lastProcessedText = '';
   // Cached TOC headers + per-chapter rolled-up word counts, recomputed only when
   // the editor text changes (never inside build()).
   List<TocHeader> _tocHeaders = const [];
   double _initialScaleZoom = 1.0;
+  final TypewriterPause _typewriterPause = TypewriterPause();
+  bool _typewriterForce = false;
   int _typewriterCaretLine = -1;
   String _typewriterText = '';
 
@@ -115,6 +129,21 @@ class _EditorScreenState extends State<EditorScreen> {
         // HistoryProvider not in tree
       }
     }
+  }
+
+  /// Words in the current selection (0 when nothing is selected). Selection
+  /// moves notify the controller without changing the text, so this runs
+  /// separately from [_onEditorTextChanged].
+  void _onSelectionChanged() {
+    if (!mounted) return;
+    final sel = _editorController.selection;
+    final text = _editorController.text;
+    caretFormatting.value = formattingAt(text, sel);
+    int words = 0;
+    if (sel.isValid && !sel.isCollapsed && sel.end <= text.length) {
+      words = countWords(text.substring(sel.start, sel.end));
+    }
+    if (words != _selectedWordCount) setState(() => _selectedWordCount = words);
   }
 
   void _onEditorTextChanged() {
@@ -209,9 +238,16 @@ class _EditorScreenState extends State<EditorScreen> {
     if (!enabled) return;
 
     final selection = _editorController.selection;
-    if (!selection.isValid || !_scrollController.hasClients) return;
+    final windowed = windowedEditorFor(_editorController);
+    if (!selection.isValid || (windowed == null && !_scrollController.hasClients)) return;
 
     final text = _editorController.text;
+    // Mouse selection in progress (item 18): hold still. Text typed without a
+    // key event (IME, soft keyboard, paste from a menu) also ends the pause.
+    if (_typewriterPause.suspended) {
+      if (text == _typewriterText) return;
+      _typewriterPause.suspended = false;
+    }
     final caret = selection.extentOffset;
     int caretLine = 0;
     final limit = caret < text.length ? caret : text.length;
@@ -219,16 +255,22 @@ class _EditorScreenState extends State<EditorScreen> {
       if (text.codeUnitAt(i) == 10) caretLine++;
     }
     final bool textChanged = text != _typewriterText;
-    if (caretLine == _typewriterCaretLine && !textChanged) return;
+    if (caretLine == _typewriterCaretLine && !textChanged && !_typewriterForce) return;
+    _typewriterForce = false;
     _typewriterCaretLine = caretLine;
     _typewriterText = text;
 
+    if (windowed != null) {
+      windowed.revealOffset(caret, fraction: 0.5, duration: const Duration(milliseconds: 100));
+      return;
+    }
     final target = typewriterTargetOffset(
       text: text,
       caretOffset: caret,
       zoomLevel: _editorProvider.zoomLevel,
       pageWidth: _editorProvider.pageWidth,
       viewportHeight: _scrollController.position.viewportDimension,
+      font: context.read<SettingsProvider>().editorFont,
     ).clamp(0.0, _scrollController.position.maxScrollExtent);
 
     if ((target - _scrollController.offset).abs() < 1.0) return;
@@ -239,8 +281,54 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
+  /// Key path of item 18: a text-changing or caret-moving key ends the
+  /// mouse-selection pause and re-centres once, after the key has been applied.
+  bool _onTypewriterKey(KeyEvent event) {
+    if (!_typewriterPause.suspended || !_editorFocusNode.hasFocus) return false;
+    final kb = HardwareKeyboard.instance;
+    if (!TypewriterPause.resumes(event,
+        ctrlOrMeta: kb.isControlPressed || kb.isMetaPressed, alt: kb.isAltPressed)) {
+      return false;
+    }
+    _typewriterPause.suspended = false;
+    _typewriterForce = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_isDeactivated) _onTypewriterUpdate();
+    });
+    return false;
+  }
+
+  /// Scrolls so the character at [charOffset] sits a third of the way down
+  /// the viewport, using the editor's real laid-out (styled) text. Returns
+  /// false when the editor is not laid out yet.
+  bool _scrollToCharacterViaEditable(int charOffset) {
+    final editable = _editorFocusNode.context?.findAncestorStateOfType<EditableTextState>();
+    if (editable == null || !editable.mounted || !_scrollController.hasClients) return false;
+    final viewport = _scrollController.position.context.storageContext.findRenderObject();
+    final box = editable.renderEditable;
+    if (viewport is! RenderBox || !viewport.attached || !box.attached || !box.hasSize) return false;
+    final caret = box.getLocalRectForCaret(TextPosition(offset: charOffset));
+    final caretY = box.localToGlobal(caret.topLeft).dy;
+    final viewportY = viewport.localToGlobal(Offset.zero).dy;
+    final target = _scrollController.position.pixels +
+        (caretY - viewportY) -
+        _scrollController.position.viewportDimension / 3;
+    _scrollController.animateTo(
+      target.clamp(0.0, _scrollController.position.maxScrollExtent),
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeInOut,
+    );
+    return true;
+  }
+
   void _jumpToCharacterOffset(int charOffset) {
     if (charOffset < 0 || charOffset >= _editorController.text.length) return;
+    final windowed = windowedEditorFor(_editorController);
+    if (windowed != null) {
+      windowed.revealOffset(charOffset);
+      return;
+    }
+    if (_scrollToCharacterViaEditable(charOffset)) return;
     
     final text = _editorController.text;
     final zoomLevel = context.read<EditorProvider>().zoomLevel;
@@ -250,11 +338,10 @@ class _EditorScreenState extends State<EditorScreen> {
     final textPainter = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(
+        style: context.read<SettingsProvider>().editorFont.apply(TextStyle(
           fontSize: 16.0 * zoomLevel,
           height: 1.8,
-          fontFamily: 'Georgia',
-        ),
+        )),
       ),
       textDirection: TextDirection.ltr,
     );
@@ -293,8 +380,11 @@ class _EditorScreenState extends State<EditorScreen> {
     _tocHeaders = parseTocHeaders(editorProvider.content);
     _lastProcessedText = editorProvider.content;
     _editorFocusNode.addListener(_onEditorFocusChange);
+    ActiveEditor.controller = _editorController;
     _editorController.addListener(_onEditorTextChanged);
+    _editorController.addListener(_onSelectionChanged);
     _editorController.addListener(_onTypewriterUpdate);
+    HardwareKeyboard.instance.addHandler(_onTypewriterKey);
     HardwareKeyboard.instance.addHandler(_handleGlobalKey);
 
     _editorProvider = context.read<EditorProvider>();
@@ -314,8 +404,11 @@ class _EditorScreenState extends State<EditorScreen> {
   @override
   void dispose() {
     _editorFocusNode.removeListener(_onEditorFocusChange);
+    if (ActiveEditor.controller == _editorController) ActiveEditor.controller = null;
     _editorController.removeListener(_onEditorTextChanged);
+    _editorController.removeListener(_onSelectionChanged);
     _editorController.removeListener(_onTypewriterUpdate);
+    HardwareKeyboard.instance.removeHandler(_onTypewriterKey);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _editorProvider.removeListener(_onEditorProviderChanged);
     _editorProvider.onMirrorEditAttempt = null;
@@ -362,6 +455,11 @@ class _EditorScreenState extends State<EditorScreen> {
     for (int i = 0; i < lineIndex && i < lines.length; i++) {
       charOffset += lines[i].length + 1;
     }
+    final windowed = windowedEditorFor(_editorController);
+    if (windowed != null) {
+      windowed.revealOffset(charOffset, fraction: 0.05, duration: const Duration(milliseconds: 500));
+      return;
+    }
 
     final zoomLevel = context.read<EditorProvider>().zoomLevel;
     final pageWidth = context.read<EditorProvider>().pageWidth;
@@ -370,11 +468,10 @@ class _EditorScreenState extends State<EditorScreen> {
     final textPainter = TextPainter(
       text: TextSpan(
         text: text,
-        style: TextStyle(
+        style: context.read<SettingsProvider>().editorFont.apply(TextStyle(
           fontSize: 16.0 * zoomLevel,
           height: 1.8,
-          fontFamily: 'Georgia',
-        ),
+        )),
       ),
       textDirection: TextDirection.ltr,
     );
@@ -396,6 +493,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   @override
   Widget build(BuildContext context) {
+    editorScreenBuildCount++;
     final theme = context.watch<ThemeProvider>().currentTheme;
     final editorProvider = context.watch<EditorProvider>();
     final settings = context.watch<SettingsProvider>();
@@ -406,6 +504,8 @@ class _EditorScreenState extends State<EditorScreen> {
     _editorController.theme = theme;
     _editorController.searchQuery = searchProvider.query;
     _editorController.paragraphFocusEnabled = settings.paragraphFocusEnabled;
+    listAutoContinueEnabled = settings.autoContinueListsEnabled;
+    _editorController.bulletStyle = settings.bulletStyle;
     _editorController.codexLinkingEnabled = settings.codexLinkingEnabled;
     _editorController.codexTitles = [
       for (final c in notesProvider.cards)
@@ -423,8 +523,15 @@ class _EditorScreenState extends State<EditorScreen> {
         // Formatting (Still local to editor for context)
         SingleActivator(LogicalKeyboardKey.keyT, alt: true, meta: usesCommandModifier): const SetTitleIntent(),
         SingleActivator(LogicalKeyboardKey.keyE, alt: true, meta: usesCommandModifier): const SetHeaderIntent(),
+        SingleActivator(LogicalKeyboardKey.keyJ, alt: true, meta: usesCommandModifier): const SetSubheadingIntent(),
+        SingleActivator(LogicalKeyboardKey.keyQ, alt: true, meta: usesCommandModifier): const SetQuoteIntent(),
+        SingleActivator(LogicalKeyboardKey.keyX, alt: true, meta: usesCommandModifier): const ToggleStrikethroughIntent(),
         SingleActivator(LogicalKeyboardKey.keyG, alt: true, meta: usesCommandModifier): const SetBodyIntent(),
         SingleActivator(LogicalKeyboardKey.keyL, alt: true, meta: usesCommandModifier): const SetBulletIntent(),
+        SingleActivator(LogicalKeyboardKey.keyO, alt: true, meta: usesCommandModifier): const SetNumberedIntent(),
+        SingleActivator(LogicalKeyboardKey.keyV, alt: true, meta: usesCommandModifier): const SetChecklistIntent(),
+        SingleActivator(LogicalKeyboardKey.bracketRight, control: !usesCommandModifier, meta: usesCommandModifier): const IndentIntent(),
+        SingleActivator(LogicalKeyboardKey.bracketLeft, control: !usesCommandModifier, meta: usesCommandModifier): const OutdentIntent(),
         SingleActivator(LogicalKeyboardKey.keyB, control: !usesCommandModifier, meta: usesCommandModifier): const ToggleBoldIntent(),
         SingleActivator(LogicalKeyboardKey.keyI, control: !usesCommandModifier, meta: usesCommandModifier): const ToggleItalicIntent(),
         SingleActivator(LogicalKeyboardKey.keyU, control: !usesCommandModifier, meta: usesCommandModifier): const ToggleUnderlineIntent(),
@@ -455,8 +562,15 @@ class _EditorScreenState extends State<EditorScreen> {
           }),
           SetTitleIntent: CallbackAction<SetTitleIntent>(onInvoke: (_) => _applyFormat('# ')),
           SetHeaderIntent: CallbackAction<SetHeaderIntent>(onInvoke: (_) => _applyFormat('## ')),
+          SetSubheadingIntent: CallbackAction<SetSubheadingIntent>(onInvoke: (_) => _applyFormat('### ')),
+          SetQuoteIntent: CallbackAction<SetQuoteIntent>(onInvoke: (_) => _applyFormat('> ')),
+          ToggleStrikethroughIntent: CallbackAction<ToggleStrikethroughIntent>(onInvoke: (_) => _applyFormat('~~')),
           SetBodyIntent: CallbackAction<SetBodyIntent>(onInvoke: (_) => _applyFormat('body')),
           SetBulletIntent: CallbackAction<SetBulletIntent>(onInvoke: (_) => _applyFormat('- ')),
+          SetNumberedIntent: CallbackAction<SetNumberedIntent>(onInvoke: (_) => _applyFormat('1. ')),
+          SetChecklistIntent: CallbackAction<SetChecklistIntent>(onInvoke: (_) => _applyFormat('- [ ] ')),
+          IndentIntent: CallbackAction<IndentIntent>(onInvoke: (_) => _applyFormat('indent')),
+          OutdentIntent: CallbackAction<OutdentIntent>(onInvoke: (_) => _applyFormat('outdent')),
           ToggleBoldIntent: CallbackAction<ToggleBoldIntent>(onInvoke: (_) => _applyFormat('**')),
           ToggleItalicIntent: CallbackAction<ToggleItalicIntent>(onInvoke: (_) => _applyFormat('*')),
           ToggleUnderlineIntent: CallbackAction<ToggleUnderlineIntent>(onInvoke: (_) => _applyFormat('<u>')),
@@ -518,12 +632,17 @@ class _EditorScreenState extends State<EditorScreen> {
                                         provider: editorProvider,
                                         controller: _editorController,
                                         scrollController: _scrollController,
+                                        typewriterPause: _typewriterPause,
                                         focusNode: _editorFocusNode,
                                         codexEnabled: settings.codexLinkingEnabled && !isCompactLayout,
                                         codexIndex: _editorController.codexIndex,
                                         notes: notesProvider.cards,
                                         onOpenNote: _openNote,
                                         spellCheckEnabled: settings.spellCheckEnabled == true,
+                                        editorFont: settings.editorFont,
+                                        typewriterEnabled: settings.typewriterEnabled,
+                                        grammarHintsEnabled: settings.grammarHintsEnabled == true,
+                                        smartPunctuationEnabled: settings.smartPunctuationEnabled == true,
                                         onChanged: (val) {
                                           final settings = context.read<SettingsProvider>();
                                           final sync = context.read<SyncProvider>();
@@ -553,6 +672,17 @@ class _EditorScreenState extends State<EditorScreen> {
                                           },
                                           onScaleStart: _onScaleStart,
                                           onScaleUpdate: _onScaleUpdate,
+                                          child: paperArea,
+                                        );
+                                      } else {
+                                        // Desktop: trackpad pinch arrives as
+                                        // pan/zoom pointer events. A plain
+                                        // Listener stays out of the gesture
+                                        // arena, so it cannot steal text
+                                        // selection drags or scrolling.
+                                        paperArea = Listener(
+                                          onPointerPanZoomStart: _onTrackpadPanZoomStart,
+                                          onPointerPanZoomUpdate: _onTrackpadPanZoomUpdate,
                                           child: paperArea,
                                         );
                                       }
@@ -643,6 +773,7 @@ class _EditorScreenState extends State<EditorScreen> {
                     EditorStatusBar(
                       theme: theme,
                       wordCount: _currentWordCount,
+                      selectedWordCount: _selectedWordCount,
                       isLeftSidebarOpen: uiState.isLeftSidebarOpen,
                       isRightSidebarOpen: uiState.isRightSidebarOpen,
                       isFullscreen: uiState.isFullscreen,
@@ -800,27 +931,7 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
 
-  int _calculateWordCount(String text) {
-    int count = 0;
-    bool inWord = false;
-    final length = text.length;
-    for (int i = 0; i < length; i++) {
-      final codeUnit = text.codeUnitAt(i);
-      final isWhitespace = codeUnit == 32 || codeUnit == 10 || codeUnit == 13 || codeUnit == 9;
-      if (isWhitespace) {
-        if (inWord) {
-          count++;
-          inWord = false;
-        }
-      } else {
-        inWord = true;
-      }
-    }
-    if (inWord) {
-      count++;
-    }
-    return count;
-  }
+  int _calculateWordCount(String text) => countWords(text);
 
   /// The first edit of a mirrored project. Forks it into a project this
   /// device owns and switches the app there, so the keystroke lands somewhere
@@ -874,8 +985,22 @@ class _EditorScreenState extends State<EditorScreen> {
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
-    if (details.pointerCount > 1 && details.scale != 1.0) {
-      context.read<EditorProvider>().setZoomLevel(_initialScaleZoom * details.scale);
+    if (details.pointerCount > 1) _applyPinchScale(details.scale);
+  }
+
+  void _onTrackpadPanZoomStart(PointerPanZoomStartEvent event) {
+    _initialScaleZoom = context.read<EditorProvider>().zoomLevel;
+  }
+
+  void _onTrackpadPanZoomUpdate(PointerPanZoomUpdateEvent event) {
+    _applyPinchScale(event.scale);
+  }
+
+  /// Shared by touch pinch and trackpad pinch; a scale of exactly 1.0 means a
+  /// pure pan (two-finger scroll) and must not touch the zoom.
+  void _applyPinchScale(double scale) {
+    if (scale != 1.0) {
+      context.read<EditorProvider>().setZoomLevel(_initialScaleZoom * scale);
     }
   }
 }

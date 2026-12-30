@@ -11,6 +11,9 @@ import '../providers/editor_provider.dart';
 import '../providers/theme_provider.dart';
 import '../providers/shortcuts_provider.dart';
 import '../widgets/shortcuts.dart';
+import '../caret_formatting.dart';
+import 'format_menu.dart';
+import '../marker_aware_editing.dart' show PastePlainTextIntent;
 import '../../settings/providers/settings_provider.dart';
 import '../../settings/providers/history_provider.dart';
 import '../../settings/screens/settings_screen.dart';
@@ -114,8 +117,8 @@ class MacMenuBarWrapper extends StatelessWidget {
     final historyProvider = context.read<HistoryProvider>();
 
     // 1. Flush/save current project stats and sync
-    await historyProvider.saveStatsNow();
-    await editorProvider.flushSync(
+    await historyProvider.saveStatsNow(remoteInBackground: true);
+    editorProvider.flushSyncInBackground(
       syncProvider: syncProvider,
       projectName: settings.currentProjectName,
     );
@@ -138,8 +141,9 @@ class MacMenuBarWrapper extends StatelessWidget {
     final historyProvider = context.read<HistoryProvider>();
 
     // 1. Flush/save current project stats and sync
-    await historyProvider.saveStatsNow();
-    await editorProvider.flushSync(
+    await historyProvider.saveStatsNow(remoteInBackground: true);
+    // (the upload runs in the background; creating must not wait on the network)
+    editorProvider.flushSyncInBackground(
       syncProvider: syncProvider,
       projectName: settings.currentProjectName,
     );
@@ -197,7 +201,9 @@ class MacMenuBarWrapper extends StatelessWidget {
       builder: (context, settingsState, _) {
         final settings = context.read<SettingsProvider>();
 
-        return PlatformMenuBar(
+        return ValueListenableBuilder<FormattingState>(
+          valueListenable: caretFormatting,
+          builder: (context, formatting, _) => PlatformMenuBar(
           menus: [
             PlatformMenu(
               label: 'Pellucid',
@@ -298,6 +304,16 @@ class MacMenuBarWrapper extends StatelessWidget {
                   },
                 ),
                 PlatformMenuItem(
+                  label: 'Paste as Plain Text',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.keyV, meta: true, shift: true),
+                  onSelected: () {
+                    final contextNode = FocusManager.instance.primaryFocus?.context;
+                    if (contextNode != null) {
+                      Actions.maybeInvoke(contextNode, const PastePlainTextIntent());
+                    }
+                  },
+                ),
+                PlatformMenuItem(
                   label: 'Select All',
                   shortcut: const SingleActivator(LogicalKeyboardKey.keyA, meta: true),
                   onSelected: () {
@@ -333,6 +349,10 @@ class MacMenuBarWrapper extends StatelessWidget {
                   },
                 ),
               ],
+            ),
+            PlatformMenu(
+              label: 'Format',
+              menus: formatMenuItems(formatting),
             ),
             PlatformMenu(
               label: 'Projects',
@@ -592,6 +612,7 @@ class MacMenuBarWrapper extends StatelessWidget {
             ),
           ],
           child: child,
+        ),
         );
       },
     );
@@ -647,7 +668,7 @@ class MacMenuBarWrapper extends StatelessWidget {
     );
     if (result == null) return;
     try {
-      await ExportService().exportToPdf(content, result.path);
+      await ExportService().exportToPdf(content, result.path, font: settings.editorFont);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exported to ${result.path}')));
       }
@@ -677,6 +698,8 @@ class MacMenuBarWrapper extends StatelessWidget {
         title: projectName,
         author: 'Pellucid',
         filePath: result.path,
+        font: settings.editorFont,
+        bullets: settings.bulletStyle,
       );
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exported to ${result.path}')));

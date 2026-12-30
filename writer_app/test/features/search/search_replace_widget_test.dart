@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pellucid/features/editor/list_marker.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:provider/provider.dart';
+import 'package:pellucid/features/editor/providers/editor_font.dart';
 import 'package:pellucid/features/editor/providers/editor_provider.dart';
 import 'package:pellucid/features/editor/providers/theme_provider.dart';
 import 'package:pellucid/features/editor/providers/shortcuts_provider.dart';
@@ -17,7 +19,10 @@ import 'package:pellucid/features/editor/screens/editor_screen.dart';
 
 class MockEditorProvider extends Mock implements EditorProvider {}
 class MockThemeProvider extends Mock implements ThemeProvider {}
-class MockSettingsProvider extends Mock implements SettingsProvider {}
+class MockSettingsProvider extends Mock implements SettingsProvider {
+  @override
+  EditorFont get editorFont => EditorFont.defaultFont;
+}
 class MockSyncProvider extends Mock implements SyncProvider {}
 class MockHistoryProvider extends Mock implements HistoryProvider {}
 class MockNotesProvider extends Mock implements NotesProvider {}
@@ -77,6 +82,11 @@ void main() {
     when(() => mockSettings.codexLinkingEnabled).thenReturn(false);
     when(() => mockSettings.tocWordCountsEnabled).thenReturn(true);
     when(() => mockSettings.spellCheckEnabled).thenReturn(true);
+    when(() => mockSettings.grammarHintsEnabled).thenReturn(false);
+    when(() => mockSettings.smartPunctuationEnabled).thenReturn(false);
+    when(() => mockSettings.autoContinueListsEnabled).thenReturn(true);
+    when(() => mockSettings.bulletStyle).thenReturn(BulletStyle.defaultStyle);
+    when(() => mockSettings.attributionDuplicateHighlightEnabled).thenReturn(true);
 
     when(() => mockHistory.history).thenReturn([]);
     when(() => mockHistory.currentProjectStats).thenReturn(ProjectStats());

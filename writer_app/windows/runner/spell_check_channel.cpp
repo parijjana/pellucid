@@ -7,6 +7,7 @@
 
 #include <flutter/standard_method_codec.h>
 
+#include <cwctype>
 #include <map>
 #include <string>
 #include <vector>
@@ -32,6 +33,36 @@ std::wstring Utf16FromUtf8(const std::string& utf8) {
   ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
                         static_cast<int>(utf8.size()), utf16.data(), length);
   return utf16;
+}
+
+constexpr size_t kMaxLearnableCodePoints = 64;
+
+// Whitespace as Dart's \s sees it (iswspace misses some of these in the C
+// locale), plus control characters.
+bool IsBlankOrControl(wchar_t c) {
+  if (::iswspace(c) || ::iswcntrl(c)) return true;
+  switch (c) {
+    case 0x00A0: case 0x1680: case 0x2028: case 0x2029: case 0x202F:
+    case 0x205F: case 0x3000: case 0xFEFF:
+      return true;
+    default:
+      return c >= 0x2000 && c <= 0x200A;
+  }
+}
+
+// Learn/Ignore accept one word: 1-64 code points (a surrogate pair counts
+// once), no whitespace or control characters. Mirrors
+// NativeSpellCheckService.isLearnableWord on the Dart side.
+bool IsLearnableWord(const std::wstring& word) {
+  if (word.empty()) return false;
+  size_t code_points = 0;
+  for (size_t i = 0; i < word.size(); ++i) {
+    const wchar_t c = word[i];
+    if (c >= 0xDC00 && c <= 0xDFFF) continue;  // low surrogate: same code point
+    if (IsBlankOrControl(c)) return false;
+    if (++code_points > kMaxLearnableCodePoints) return false;
+  }
+  return true;
 }
 
 const std::string* StringArg(const EncodableMap& args, const char* key) {
@@ -88,6 +119,17 @@ class WindowsSpellChecker {
       error.Reset();
     }
     return results;
+  }
+
+  // UNTESTED ON WINDOWS (written on a Mac): adds the word to the user
+  // dictionary (ISpellChecker::Add) or ignores it for this session
+  // (ISpellChecker::Ignore).
+  bool WordAction(const std::wstring& word,
+                  const std::vector<std::wstring>& languages, bool learn) {
+    ISpellChecker* checker = CheckerFor(languages);
+    if (!checker || word.empty()) return false;
+    return SUCCEEDED(learn ? checker->Add(word.c_str())
+                           : checker->Ignore(word.c_str()));
   }
 
  private:
@@ -162,11 +204,33 @@ RegisterSpellCheckChannel(flutter::BinaryMessenger* messenger) {
   channel->SetMethodCallHandler(
       [checker](const flutter::MethodCall<EncodableValue>& call,
                 std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
-        if (call.method_name() != "checkSpelling") {
+        const bool is_word_action =
+            call.method_name() == "learnWord" || call.method_name() == "ignoreWord";
+        if (call.method_name() != "checkSpelling" && !is_word_action) {
           result->NotImplemented();
           return;
         }
         const auto* args = std::get_if<EncodableMap>(call.arguments());
+        if (is_word_action) {  // untested on Windows
+          const std::string* word = args ? StringArg(*args, "word") : nullptr;
+          std::vector<std::wstring> langs;
+          if (args) {
+            if (const auto* locale = StringArg(*args, "locale")) {
+              langs.push_back(Utf16FromUtf8(*locale));
+            }
+            if (const auto* language = StringArg(*args, "language")) {
+              langs.push_back(Utf16FromUtf8(*language));
+            }
+          }
+          // One word only, as on the Dart side (isLearnableWord): 1-64 code
+          // points, no whitespace or control characters. ISpellChecker::Add
+          // writes the user's dictionary, so reject anything else here too.
+          const std::wstring wide = word ? Utf16FromUtf8(*word) : std::wstring();
+          result->Success(EncodableValue(
+              IsLearnableWord(wide) &&
+              checker->WordAction(wide, langs, call.method_name() == "learnWord")));
+          return;
+        }
         const std::string* text = args ? StringArg(*args, "text") : nullptr;
         if (!text) {
           result->Success(EncodableValue(EncodableList()));

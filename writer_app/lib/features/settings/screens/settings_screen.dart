@@ -1,5 +1,5 @@
 // @trace FEAT-20260517-115000-0004
-// Description: Unified Settings Dashboard (Setup, Projects, Statistics).
+// Description: Unified Settings Dashboard (Projects, Setup, Statistics).
 
 import 'dart:io';
 import 'package:flutter/foundation.dart';
@@ -11,6 +11,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:provider/provider.dart';
 import 'package:file_selector/file_selector.dart';
 import '../providers/settings_provider.dart';
+import '../../editor/list_marker.dart';
+import '../../editor/providers/editor_font.dart';
 import '../../editor/providers/editor_provider.dart';
 import '../../editor/providers/theme_provider.dart';
 import '../../editor/widgets/integrated_header.dart';
@@ -66,6 +68,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
+  /// Lets the user name (or rename) the Drive connection, e.g. "Personal
+  /// Drive". Stored locally only.
+  void _showAccountNameDialog(SyncProvider sync, WriterTheme theme) {
+    final controller = TextEditingController(text: sync.accountLabel ?? '');
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: theme.sidebarColor,
+        title: Text('Name this connection', style: TextStyle(color: theme.foregroundColor)),
+        content: TextField(
+          key: const Key('drive-account-name-field'),
+          controller: controller,
+          autofocus: true,
+          style: TextStyle(color: theme.foregroundColor),
+          decoration: InputDecoration(
+            hintText: 'e.g. Personal Drive',
+            hintStyle: TextStyle(color: theme.foregroundColor.withValues(alpha: 0.2)),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () async {
+              await sync.setAccountLabel(controller.text);
+              if (dialogContext.mounted) Navigator.pop(dialogContext);
+            },
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _handleSyncLogin(SyncProvider sync) async {
     try {
       final settings = context.read<SettingsProvider>();
@@ -87,6 +122,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Connected and synced to Google Drive.'))
           );
+          // Google did not tell us who this is: ask the user to name it.
+          if (sync.accountLabel == null) {
+            _showAccountNameDialog(sync, context.read<ThemeProvider>().currentTheme);
+          }
         }
       }
     } catch (e) {
@@ -97,6 +136,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _exportPdf(BuildContext context, String content, String projectName, String? projectPath) async {
+    final font = context.read<SettingsProvider>().editorFont;
     final FileSaveLocation? result = await getSaveLocation(
       suggestedName: '$projectName.pdf',
       initialDirectory: projectPath,
@@ -104,7 +144,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (result == null) return;
     try {
-      await _exportService.exportToPdf(content, result.path);
+      await _exportService.exportToPdf(content, result.path, font: font);
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exported to ${result.path}')));
     } catch (e) {
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Export failed: $e')));
@@ -112,6 +152,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _exportEpub(BuildContext context, String content, String projectName, String? projectPath) async {
+    final font = context.read<SettingsProvider>().editorFont;
+    final bullets = context.read<SettingsProvider>().bulletStyle;
     final FileSaveLocation? result = await getSaveLocation(
       suggestedName: '$projectName.epub',
       initialDirectory: projectPath,
@@ -124,6 +166,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         title: projectName,
         author: 'Pellucid',
         filePath: result.path,
+        font: font,
+        bullets: bullets,
       );
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Exported to ${result.path}')));
     } catch (e) {
@@ -251,7 +295,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // --- PART 1: SETUP ---
+                        // --- PART 1: PROJECTS ---
+                        _collapsibleHeader(
+                          title: 'Projects',
+                          theme: theme,
+                          isExpanded: _isProjectsExpanded,
+                          onToggle: () => setState(() => _isProjectsExpanded = !_isProjectsExpanded),
+                        ),
+                        if (_isProjectsExpanded) ...[
+                          const SizedBox(height: 24),
+                          if (settings.masterDirectoryPath != null) ...[
+                            _buildProjectControls(theme),
+                            const SizedBox(height: 16),
+                            _buildProjectArea(settings, history, theme),
+                            const SizedBox(height: 32),
+                            _subHeader('In your Drive', theme),
+                            const SizedBox(height: 12),
+                            DriveProjectsSection(theme: theme),
+                            const SizedBox(height: 40),
+                            _subHeader('Publish & Export', theme),
+                            const SizedBox(height: 16),
+                            _buildExportOptions(context, theme, editor.content, settings.currentProjectName ?? 'Untitled', settings.currentProjectPath),
+                          ] else ...[
+                            _buildPlaceholderTile('Please select a Master Storage Folder to view projects.', theme),
+                          ],
+                        ],
+
+                        const SizedBox(height: 60),
+
+                        // --- PART 2: SETUP ---
                         _collapsibleHeader(
                           title: 'Setup',
                           theme: theme,
@@ -288,34 +360,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 context.read<ThemeProvider>().setTheme(newTheme);
                               },
                             ),
-                          ],
-                        ],
-
-                        const SizedBox(height: 60),
-
-                        // --- PART 2: PROJECTS ---
-                        _collapsibleHeader(
-                          title: 'Projects',
-                          theme: theme,
-                          isExpanded: _isProjectsExpanded,
-                          onToggle: () => setState(() => _isProjectsExpanded = !_isProjectsExpanded),
-                        ),
-                        if (_isProjectsExpanded) ...[
-                          const SizedBox(height: 24),
-                          if (settings.masterDirectoryPath != null) ...[
-                            _buildProjectControls(theme),
-                            const SizedBox(height: 16),
-                            _buildProjectArea(settings, history, theme),
-                            const SizedBox(height: 32),
-                            _subHeader('In your Drive', theme),
-                            const SizedBox(height: 12),
-                            DriveProjectsSection(theme: theme),
-                            const SizedBox(height: 40),
-                            _subHeader('Publish & Export', theme),
-                            const SizedBox(height: 16),
-                            _buildExportOptions(context, theme, editor.content, settings.currentProjectName ?? 'Untitled', settings.currentProjectPath),
-                          ] else ...[
-                            _buildPlaceholderTile('Please select a Master Storage Folder to view projects.', theme),
                           ],
                         ],
 
@@ -448,7 +492,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           maxCrossAxisExtent: 220,
           crossAxisSpacing: 12,
           mainAxisSpacing: 12,
-          childAspectRatio: 1.4,
+          mainAxisExtent: kProjectCardExtent,
         ),
         itemCount: filtered.length + 1,
         itemBuilder: (context, index) {
@@ -482,8 +526,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               final notesProvider = context.read<NotesProvider>();
               final historyProvider = context.read<HistoryProvider>();
 
-              await historyProvider.saveStatsNow();
-              await editorProvider.flushSync(
+              await historyProvider.saveStatsNow(remoteInBackground: true);
+              editorProvider.flushSyncInBackground(
                 syncProvider: syncProvider,
                 projectName: settings.currentProjectName,
               );
@@ -503,8 +547,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               final historyProvider = context.read<HistoryProvider>();
 
               if (!isActive) {
-                await historyProvider.saveStatsNow();
-                await editorProvider.flushSync(
+                await historyProvider.saveStatsNow(remoteInBackground: true);
+                editorProvider.flushSyncInBackground(
                   syncProvider: syncProvider,
                   projectName: settings.currentProjectName,
                 );
@@ -764,8 +808,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 Text(sync.isLoggedIn ? 'Google Drive Connected' : 'Cloud Sync Off',
                   style: TextStyle(color: theme.foregroundColor, fontWeight: FontWeight.bold, fontSize: 14)),
+                if (sync.isLoggedIn)
+                  GestureDetector(
+                    onTap: () => _showAccountNameDialog(sync, theme),
+                    child: Text(
+                      sync.accountLabel ?? 'Name this connection',
+                      key: const Key('drive-account-label'),
+                      style: TextStyle(
+                        color: theme.foregroundColor.withValues(alpha: sync.accountLabel == null ? 0.4 : 0.8),
+                        fontSize: 12,
+                        decoration: TextDecoration.underline,
+                      ),
+                    ),
+                  ),
                 Text(!isFolderSelected ? 'Select Master Folder first.' : 'Automated backups to Pellucid Vault.',
                   style: TextStyle(color: theme.foregroundColor.withValues(alpha: 0.4), fontSize: 11)),
+                if (sync.storageError != null)
+                  Text(sync.storageError!,
+                    style: TextStyle(color: theme.foregroundColor.withValues(alpha: 0.7), fontSize: 11)),
               ],
             ),
           ),
@@ -897,12 +957,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _buildToggleRow(label: 'Typewriter Scrolling', value: settings.typewriterEnabled, onChanged: settings.toggleTypewriter, theme: theme),
         _buildToggleRow(label: 'Paragraph Focus', value: settings.paragraphFocusEnabled, onChanged: settings.toggleParagraphFocus, theme: theme),
         _buildToggleRow(label: 'Codex Linking', value: settings.codexLinkingEnabled, onChanged: settings.toggleCodexLinking, theme: theme),
-        // macOS toggles this from the menu bar (Edit → Check Spelling While
-        // Typing); Windows has no menu bar, so it lives here.
-        if (!kIsWeb && Platform.isWindows)
-          _buildToggleRow(label: 'Spell Check', value: settings.spellCheckEnabled, onChanged: settings.toggleSpellCheck, theme: theme),
+        // Same ToggleSpellCheckIntent as Alt+K / Cmd+Opt+K and the macOS
+        // menu item, so the setting, the notice and the menu tick stay in sync.
+        if (!kIsWeb && (Platform.isWindows || Platform.isMacOS))
+          _buildToggleRow(
+            label: 'Spell Check',
+            value: settings.spellCheckEnabled,
+            onChanged: (enabled) {
+              const intent = ToggleSpellCheckIntent();
+              if (Actions.maybeFind<ToggleSpellCheckIntent>(context) != null) {
+                Actions.invoke(context, intent);
+              } else {
+                settings.toggleSpellCheck(enabled);
+              }
+            },
+            theme: theme,
+          ),
+        _buildToggleRow(label: 'Grammar Hints', value: settings.grammarHintsEnabled, onChanged: settings.toggleGrammarHints, theme: theme),
+        _buildToggleRow(label: 'Smart Punctuation', value: settings.smartPunctuationEnabled, onChanged: settings.toggleSmartPunctuation, theme: theme),
+        _buildToggleRow(label: 'Auto-continue Lists', value: settings.autoContinueListsEnabled, onChanged: settings.toggleAutoContinueLists, theme: theme),
+        _buildToggleRow(label: 'Highlight Duplicate Attributions', value: settings.attributionDuplicateHighlightEnabled, onChanged: settings.toggleAttributionDuplicateHighlight, theme: theme),
         _buildToggleRow(label: 'TOC Word Counts', value: settings.tocWordCountsEnabled, onChanged: settings.toggleTocWordCounts, theme: theme),
         _buildDailyGoalRow(settings, theme),
+        _buildFontRow(settings, theme),
+        _buildBulletStyleRow(settings, theme),
         _buildToggleRow(label: 'Battery Guard', value: settings.batteryGuardEnabled, onChanged: settings.toggleBatteryGuard, theme: theme),
         if (settings.batteryGuardEnabled) ...[
           Padding(
@@ -942,6 +1020,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ],
       ],
+    );
+  }
+
+  Widget _buildFontRow(SettingsProvider settings, WriterTheme theme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text('Document Font', style: TextStyle(color: theme.foregroundColor, fontSize: 13)),
+          DropdownButton<EditorFont>(
+            key: const Key('document_font_dropdown'),
+            value: settings.editorFont,
+            dropdownColor: theme.sidebarColor,
+            style: TextStyle(color: theme.foregroundColor, fontSize: 13),
+            underline: const SizedBox(),
+            onChanged: (EditorFont? value) {
+              if (value != null) settings.setEditorFont(value);
+            },
+            items: EditorFont.values.map<DropdownMenuItem<EditorFont>>((EditorFont f) {
+              return DropdownMenuItem<EditorFont>(
+                value: f,
+                child: Text(f.label, style: f.apply()),
+              );
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Bullet glyph set for lists: display only, files keep `-` (slice 5b).
+  Widget _buildBulletStyleRow(SettingsProvider settings, WriterTheme theme) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text('Bullet Style', style: TextStyle(color: theme.foregroundColor, fontSize: 13)),
+          DropdownButton<BulletStyle>(
+            key: const Key('bullet_style_dropdown'),
+            value: settings.bulletStyle,
+            dropdownColor: theme.sidebarColor,
+            style: TextStyle(color: theme.foregroundColor, fontSize: 13),
+            underline: const SizedBox(),
+            onChanged: (BulletStyle? value) {
+              if (value != null) settings.setBulletStyle(value);
+            },
+            items: BulletStyle.values
+                .map((b) => DropdownMenuItem<BulletStyle>(value: b, child: Text('${b.label}  ${b.sample}')))
+                .toList(),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1078,19 +1210,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 final historyProvider = context.read<HistoryProvider>();
                 final navigator = Navigator.of(context);
 
-                await historyProvider.saveStatsNow();
-                await editorProvider.flushSync(
+                final name = controller.text;
+                // Close first: nothing below needs the dialog, and the work
+                // that follows must not keep it on screen.
+                navigator.pop();
+
+                await historyProvider.saveStatsNow(remoteInBackground: true);
+                // Upload of the old project runs in the background: creating a
+                // project must not wait on the network.
+                editorProvider.flushSyncInBackground(
                   syncProvider: syncProvider,
                   projectName: settings.currentProjectName,
                 );
-                final success = await settings.createProject(controller.text);
+                final success = await settings.createProject(name);
                 if (success && mounted) {
                   final path = settings.currentProjectPath;
                   await editorProvider.loadProject(path);
-                  await notesProvider.loadProject(path, projectName: controller.text);
+                  await notesProvider.loadProject(path, projectName: name);
                   await historyProvider.loadProjectStats(path);
-                  await settings.refreshProjects();
-                  navigator.pop();
                 }
               }
             },

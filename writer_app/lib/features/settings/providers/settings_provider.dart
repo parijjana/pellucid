@@ -9,10 +9,13 @@ import 'package:path_provider/path_provider.dart';
 import 'package:file/memory.dart';
 import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
 import 'settings_database.dart';
+import '../../editor/list_marker.dart';
+import '../../editor/providers/editor_font.dart';
 import 'project_stats.dart';
 import '../../editor/providers/storage_service.dart';
 import '../../sidebar/providers/note_card.dart';
 import '../../sync/services/project_fork.dart';
+import '../../sync/services/token_store.dart';
 
 class ProjectInfo {
   final String name;
@@ -42,13 +45,16 @@ class SettingsProvider extends ChangeNotifier {
   bool _currentSessionEnabled = false;
   bool _targetSessionEnabled = false;
   Duration _targetSessionTime = const Duration(minutes: 60);
-  Duration _currentSessionTime = Duration.zero;
+  /// Per-second clocks live in their own notifiers so a tick never calls
+  /// notifyListeners on this (app-wide) provider; only the widgets that show
+  /// them listen.
+  final ValueNotifier<Duration> _sessionTime = ValueNotifier(Duration.zero);
   Timer? _sessionTimer;
 
   // Focus/Pomodoro Settings
   bool _focusTimerEnabled = false;
   final Duration _pomodoroDuration = const Duration(minutes: 25);
-  Duration _pomodoroRemaining = const Duration(minutes: 25);
+  final ValueNotifier<Duration> _pomodoroRemainingN = ValueNotifier(const Duration(minutes: 25));
   bool _isPomodoroActive = false;
   Timer? _pomodoroTimer;
 
@@ -80,6 +86,16 @@ class SettingsProvider extends ChangeNotifier {
 
   // Spell Check Setting
   bool _spellCheckEnabled = true;
+  EditorFont _editorFont = EditorFont.defaultFont;
+
+  // Editing on/off switches (backlog item 26), all on by default.
+  bool _grammarHintsEnabled = true;
+  bool _smartPunctuationEnabled = true;
+  // Read by the list Enter rule (list_editing.dart: listAutoContinueEnabled), set from the editor screen.
+  bool _autoContinueListsEnabled = true;
+  BulletStyle _bulletStyle = BulletStyle.defaultStyle;
+  // Read by the attribution list (note_editor_dialog.dart) for the duplicate tint.
+  bool _attributionDuplicateHighlightEnabled = true;
 
   // Google OAuth Settings
   String? _googleClientId;
@@ -91,8 +107,12 @@ class SettingsProvider extends ChangeNotifier {
   String? _currentProjectName;
   List<ProjectInfo> _availableProjects = [];
 
-  SettingsProvider({SettingsDatabase? settingsDatabase, StorageService? storageService}) 
+  // The custom client secret lives in the OS secret store, not SQLite.
+  final TokenStore _tokens;
+
+  SettingsProvider({SettingsDatabase? settingsDatabase, StorageService? storageService, TokenStore? tokenStore})
       : _db = settingsDatabase ?? SettingsDatabase.instance,
+        _tokens = tokenStore ?? TokenStore(),
         _storageService = storageService ?? (kIsWeb ? StorageService(fileSystem: MemoryFileSystem()) : StorageService()) {
     _startSessionTracker();
     _startAlarmChecker();
@@ -115,8 +135,14 @@ class SettingsProvider extends ChangeNotifier {
     _tocWordCountsEnabled = (settings['toc_word_counts_enabled'] ?? 1) == 1;
     _dailyWordGoal = settings['daily_word_goal'] ?? 0;
     _spellCheckEnabled = (settings['spell_check_enabled'] ?? 1) == 1;
+    _editorFont = EditorFont.fromId(settings['editor_font'] as String?);
+    _grammarHintsEnabled = (settings['grammar_hints_enabled'] ?? 1) == 1;
+    _smartPunctuationEnabled = (settings['smart_punctuation_enabled'] ?? 1) == 1;
+    _autoContinueListsEnabled = (settings['auto_continue_lists_enabled'] ?? 1) == 1;
+    _bulletStyle = BulletStyle.fromId(settings['bullet_style'] as String?);
+    _attributionDuplicateHighlightEnabled = (settings['attribution_duplicate_highlight_enabled'] ?? 1) == 1;
     _googleClientId = settings['google_client_id'];
-    _googleClientSecret = settings['google_client_secret'];
+    _googleClientSecret = await _loadCustomClientSecret(settings['google_client_secret']);
     _syncIntervalMinutes = settings['sync_interval_minutes'] ?? 30;
     _masterDirectoryPath = settings['master_directory_path'];
     _currentProjectName = settings['current_project_name'];
@@ -173,9 +199,11 @@ class SettingsProvider extends ChangeNotifier {
   bool get currentSessionEnabled => _currentSessionEnabled;
   bool get targetSessionEnabled => _targetSessionEnabled;
   Duration get targetSessionTime => _targetSessionTime;
-  Duration get currentSessionTime => _currentSessionTime;
+  Duration get currentSessionTime => _sessionTime.value;
+  ValueListenable<Duration> get sessionTimeListenable => _sessionTime;
+  ValueListenable<Duration> get pomodoroRemainingListenable => _pomodoroRemainingN;
   bool get focusTimerEnabled => _focusTimerEnabled;
-  Duration get pomodoroRemaining => _pomodoroRemaining;
+  Duration get pomodoroRemaining => _pomodoroRemainingN.value;
   bool get isPomodoroActive => _isPomodoroActive;
   DateTime? get alarmTime => _alarmTime;
   bool get isAlarmTriggered => _isAlarmTriggered;
@@ -197,6 +225,12 @@ class SettingsProvider extends ChangeNotifier {
   String? get googleClientSecret => _googleClientSecret;
   int get syncIntervalMinutes => _syncIntervalMinutes;
   bool get spellCheckEnabled => _spellCheckEnabled;
+  EditorFont get editorFont => _editorFont;
+  bool get grammarHintsEnabled => _grammarHintsEnabled;
+  bool get smartPunctuationEnabled => _smartPunctuationEnabled;
+  bool get autoContinueListsEnabled => _autoContinueListsEnabled;
+  BulletStyle get bulletStyle => _bulletStyle;
+  bool get attributionDuplicateHighlightEnabled => _attributionDuplicateHighlightEnabled;
 
   String? get currentProjectPath {
     if (_masterDirectoryPath == null || _currentProjectName == null) return null;
@@ -265,6 +299,44 @@ class SettingsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setEditorFont(EditorFont font) {
+    if (_editorFont == font) return;
+    _editorFont = font;
+    _db.updateSetting('editor_font', font.id);
+    notifyListeners();
+  }
+
+  void toggleGrammarHints(bool enabled) {
+    _grammarHintsEnabled = enabled;
+    _db.updateSetting('grammar_hints_enabled', enabled);
+    notifyListeners();
+  }
+
+  void toggleSmartPunctuation(bool enabled) {
+    _smartPunctuationEnabled = enabled;
+    _db.updateSetting('smart_punctuation_enabled', enabled);
+    notifyListeners();
+  }
+
+  void setBulletStyle(BulletStyle style) {
+    if (_bulletStyle == style) return;
+    _bulletStyle = style;
+    _db.updateSetting('bullet_style', style.id);
+    notifyListeners();
+  }
+
+  void toggleAutoContinueLists(bool enabled) {
+    _autoContinueListsEnabled = enabled;
+    _db.updateSetting('auto_continue_lists_enabled', enabled);
+    notifyListeners();
+  }
+
+  void toggleAttributionDuplicateHighlight(bool enabled) {
+    _attributionDuplicateHighlightEnabled = enabled;
+    _db.updateSetting('attribution_duplicate_highlight_enabled', enabled);
+    notifyListeners();
+  }
+
   void toggleCodexLinking(bool enabled) {
     _codexLinkingEnabled = enabled;
     _db.updateSetting('codex_linking_enabled', enabled);
@@ -293,8 +365,36 @@ class SettingsProvider extends ChangeNotifier {
     _googleClientId = clientId;
     _googleClientSecret = clientSecret;
     await _db.updateSetting('google_client_id', clientId);
-    await _db.updateSetting('google_client_secret', clientSecret);
+    try {
+      if (clientSecret == null) {
+        await _tokens.remove(TokenStore.customClientSecretKey);
+      } else {
+        await _tokens.setString(TokenStore.customClientSecretKey, clientSecret);
+      }
+    } on TokenStorageException catch (e) {
+      // Kept in memory for this session only; never written in plaintext.
+      if (kDebugMode) print('Could not store custom client secret: $e');
+    }
+    await _db.updateSetting('google_client_secret', null);
     notifyListeners();
+  }
+
+  /// Reads the custom client secret from the secret store, first moving a
+  /// legacy plaintext copy out of the SQLite settings row if there is one.
+  Future<String?> _loadCustomClientSecret(String? legacy) async {
+    try {
+      if (legacy != null) {
+        await _tokens.setString(TokenStore.customClientSecretKey, legacy);
+        if (await _tokens.getString(TokenStore.customClientSecretKey) == legacy) {
+          await _db.updateSetting('google_client_secret', null);
+        }
+        return legacy;
+      }
+      return await _tokens.getString(TokenStore.customClientSecretKey);
+    } on TokenStorageException catch (e) {
+      if (kDebugMode) print('Could not read custom client secret: $e');
+      return legacy;
+    }
   }
 
   Future<void> setMasterDirectory(String? path) async {
@@ -447,9 +547,16 @@ class SettingsProvider extends ChangeNotifier {
     if (_masterDirectoryPath == null) return false;
     if (!StorageService.isValidProjectName(name)) return false;
     final cleanName = name.trim();
+    final alreadyListed = _availableProjects.any((p) => p.name == cleanName);
     await _storageService.initProject(_masterDirectoryPath!, cleanName);
-    await refreshProjects();
-    await setCurrentProject(cleanName);
+    if (!alreadyListed) {
+      // Incremental add: re-reading every project's stats (and, for projects
+      // with no word count yet, their whole manuscript) just to learn about
+      // one new folder made the library size part of the cost.
+      final stats = await _storageService.readProjectStats('$_masterDirectoryPath/$cleanName');
+      _availableProjects = [..._availableProjects, ProjectInfo(name: cleanName, stats: stats)];
+    }
+    await setCurrentProject(cleanName); // notifies listeners
     return true;
   }
 
@@ -477,8 +584,9 @@ class SettingsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  Timer? _alarmTimer;
   void _startAlarmChecker() {
-    Timer.periodic(const Duration(seconds: 1), (timer) {
+    _alarmTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_alarmTime != null && !_isAlarmTriggered) {
         final now = DateTime.now();
         if (now.isAfter(_alarmTime!) || now.isAtSameMomentAs(_alarmTime!)) {
@@ -502,13 +610,14 @@ class SettingsProvider extends ChangeNotifier {
     _isPomodoroActive = true;
     _pomodoroTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!_isWindowFocused) return;
-      if (_pomodoroRemaining.inSeconds > 0) {
-        _pomodoroRemaining -= const Duration(seconds: 1);
+      if (_pomodoroRemainingN.value.inSeconds > 0) {
+        _pomodoroRemainingN.value -= const Duration(seconds: 1);
       } else {
+        // Only the finish changes anything beyond the clock (active flag).
         _isPomodoroActive = false;
         timer.cancel();
+        notifyListeners();
       }
-      notifyListeners();
     });
     notifyListeners();
   }
@@ -521,7 +630,7 @@ class SettingsProvider extends ChangeNotifier {
 
   void resetPomodoro() {
     pausePomodoro();
-    _pomodoroRemaining = _pomodoroDuration;
+    _pomodoroRemainingN.value = _pomodoroDuration;
     notifyListeners();
   }
 
@@ -533,8 +642,7 @@ class SettingsProvider extends ChangeNotifier {
   void _startSessionTracker() {
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!_isWindowFocused) return;
-      _currentSessionTime += const Duration(seconds: 1);
-      notifyListeners();
+      _sessionTime.value += const Duration(seconds: 1);
     });
   }
 
@@ -580,7 +688,10 @@ class SettingsProvider extends ChangeNotifier {
   @override
   void dispose() {
     _sessionTimer?.cancel();
+    _alarmTimer?.cancel();
     _pomodoroTimer?.cancel();
+    _sessionTime.dispose();
+    _pomodoroRemainingN.dispose();
     super.dispose();
   }
 }

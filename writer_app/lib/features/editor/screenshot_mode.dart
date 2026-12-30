@@ -17,7 +17,7 @@ enum ScreenshotLayout { desktop, mobilePhone, tablet }
 
 /// Which window controls (if any) the captured header should draw. macOS capture
 /// never composites the real native traffic lights into the off-screen raster,
-/// and the Windows/Linux `WindowCaption` is `Platform`-gated off on macOS — so
+/// and the Windows/Linux caption buttons are `Platform`-gated off on macOS — so
 /// the header would otherwise be bare. `macOS` draws synthetic traffic lights for
 /// the Mac App Store set; `none` keeps every other store's shots control-free
 /// (this is what guarantees no Apple traffic lights leak into non-Mac stores).
